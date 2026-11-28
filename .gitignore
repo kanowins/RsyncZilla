@@ -18,6 +18,7 @@ crash.log
 *.tmp
 *.zip
 dist/installer/
+dist/msix/
 /rsync-win.exe
 /cygwin64/
 /web/

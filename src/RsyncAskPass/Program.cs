@@ -276,6 +276,38 @@ namespace RsyncAskPass
                                         },
                                         ["required"] = new JsonArray(JsonValue.Create("path"), JsonValue.Create("content"))
                                     }
+                                },
+                                new JsonObject
+                                {
+                                    ["name"] = "upload_to_remote",
+                                    ["description"] = "Uploads a local file (binary or text) or folder to the remote server using rsync over SSH.",
+                                    ["inputSchema"] = new JsonObject
+                                    {
+                                        ["type"] = "object",
+                                        ["properties"] = new JsonObject
+                                        {
+                                            ["local_path"] = new JsonObject { ["type"] = "string" },
+                                            ["remote_dir"] = new JsonObject { ["type"] = "string" },
+                                            ["session_id"] = new JsonObject { ["type"] = "string" }
+                                        },
+                                        ["required"] = new JsonArray(JsonValue.Create("local_path"))
+                                    }
+                                },
+                                new JsonObject
+                                {
+                                    ["name"] = "download_from_remote",
+                                    ["description"] = "Downloads a remote file (binary or text) or folder from the server to a local directory using rsync over SSH.",
+                                    ["inputSchema"] = new JsonObject
+                                    {
+                                        ["type"] = "object",
+                                        ["properties"] = new JsonObject
+                                        {
+                                            ["remote_path"] = new JsonObject { ["type"] = "string" },
+                                            ["local_dir"] = new JsonObject { ["type"] = "string" },
+                                            ["session_id"] = new JsonObject { ["type"] = "string" }
+                                        },
+                                        ["required"] = new JsonArray(JsonValue.Create("remote_path"))
+                                    }
                                 }
                             }
                         }

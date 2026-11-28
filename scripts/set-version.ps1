@@ -182,6 +182,18 @@ if (Test-Path $issFile) {
     Write-Host "  [OK] Updated $issFile" -ForegroundColor Green
 }
 
+$msixManifest = Join-Path $repoRoot "installer\msix\AppxManifest.xml"
+if (Test-Path $msixManifest) {
+    $msixContent = Get-Content $msixManifest -Raw
+    $msixContent = [System.Text.RegularExpressions.Regex]::Replace(
+        $msixContent,
+        '(?<![A-Za-z])Version="\d+\.\d+\.\d+\.\d+"',
+        "Version=`"$newVersion.0`""
+    )
+    Set-Content -Path $msixManifest -Value $msixContent -NoNewline
+    Write-Host "  [OK] Updated $msixManifest" -ForegroundColor Green
+}
+
 # 4. Update dist/RELEASE_NOTES.md if version section is missing
 if (Test-Path $releaseNotes) {
     $notesContent = Get-Content $releaseNotes -Raw

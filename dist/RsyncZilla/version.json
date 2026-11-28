@@ -1,8 +1,8 @@
 {
-  "version": "1.7.4",
-  "release_date": "2026-11-18",
-  "release_name": "RsyncZilla 1.7.4",
-  "installer_url": "https://github.com/kanowins/RsyncZilla/releases/download/v1.7.4/RsyncZilla-Setup-v1.7.4-win-x64.exe",
+  "version": "1.7.5",
+  "release_date": "2026-11-28",
+  "release_name": "RsyncZilla 1.7.5",
+  "installer_url": "https://github.com/kanowins/RsyncZilla/releases/download/v1.7.5/RsyncZilla-Setup-v1.7.5-win-x64.exe",
   "release_notes_url": "https://github.com/kanowins/RsyncZilla/blob/main/dist/RELEASE_NOTES.md",
   "github_release_url": "https://github.com/kanowins/RsyncZilla/releases"
 }

@@ -72,7 +72,7 @@ namespace RsyncZilla.Tests
             var toolsJson = JsonNode.Parse(toolsResp!) as JsonObject;
             var toolsArray = toolsJson?["result"]?["tools"] as JsonArray;
             Assert.True(toolsArray != null, $"toolsResp was: {toolsResp}");
-            Assert.Equal(7, toolsArray!.Count);
+            Assert.Equal(9, toolsArray!.Count);
         }
 
         [Fact]
@@ -401,6 +401,97 @@ namespace RsyncZilla.Tests
             Assert.StartsWith("\r\x1b[2K", received[0]);
             Assert.Contains("[🤖 AI MCP1]", received[0]);
             Assert.EndsWith("\x1b[01;32mroot@ns3135789\x1b[00m:\x1b[01;34m/home/debian/oculus\x1b[00m# ", received[0]);
+        }
+
+        [Fact]
+        public async Task McpServer_UploadAndDownloadViaRsync_ShouldTransferBinaryFilesAndRespectPermissions()
+        {
+            var vm = new MainViewModel();
+            var tab = vm.OpenTerminalTab("srv.example.com", 2222, "deploy", "secret", "/var/www/app");
+            tab.AiPermission = AiPermissionLevel.Auto;
+
+            // Verify tools/list exposes both rsync transfer tools
+            var listResp = await vm.McpServer.HandleJsonRpcMessageAsync(
+                """{"jsonrpc":"2.0","id":100,"method":"tools/list","params":{}}""");
+            Assert.Contains("upload_to_remote", listResp);
+            Assert.Contains("download_from_remote", listResp);
+
+            var tempDir = Path.Combine(Path.GetTempPath(), "RsyncZillaMcpTest_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            var localBinaryFile = Path.Combine(tempDir, "firmware.bin");
+            var downloadDir = Path.Combine(tempDir, "downloads");
+            var binaryPayload = new byte[] { 0x00, 0x89, 0x50, 0x4E, 0x47, 0xFF, 0xFE, 0x01 };
+            await File.WriteAllBytesAsync(localBinaryFile, binaryPayload);
+
+            try
+            {
+                TransferTask? capturedTask = null;
+                ConnectionProfile? capturedProfile = null;
+                vm.McpServer.CustomRsyncExecutor = (task, profile, action, ct) =>
+                {
+                    capturedTask = task;
+                    capturedProfile = profile;
+                    task.Status = TransferStatus.Completed;
+                    return Task.FromResult(true);
+                };
+
+                // 1. Upload binary file in Auto mode
+                var escapedLocal = localBinaryFile.Replace("\\", "\\\\");
+                var uploadResp = await vm.McpServer.HandleJsonRpcMessageAsync(
+                    $$"""{"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"name":"upload_to_remote","arguments":{"local_path":"{{escapedLocal}}","remote_dir":"releases"} } }""");
+
+                Assert.NotNull(capturedTask);
+                Assert.NotNull(capturedProfile);
+                Assert.Equal(TransferDirection.Upload, capturedTask!.Direction);
+                Assert.Equal(localBinaryFile, capturedTask.SourcePath);
+                Assert.Equal("/var/www/app/releases", capturedTask.DestinationPath);
+                Assert.Equal(binaryPayload.Length, capturedTask.TotalBytes);
+                Assert.False(capturedTask.IsDirectory);
+                Assert.Equal("srv.example.com", capturedProfile!.Host);
+                Assert.Equal(2222, capturedProfile.Port);
+                Assert.Contains("Upload via rsync over SSH", uploadResp);
+                Assert.Contains("/var/www/app/releases/firmware.bin", uploadResp);
+
+                // 2. Download binary file in Auto mode (creates missing local_dir automatically)
+                capturedTask = null;
+                var escapedDownloadDir = downloadDir.Replace("\\", "\\\\");
+                var downloadResp = await vm.McpServer.HandleJsonRpcMessageAsync(
+                    $$"""{"jsonrpc":"2.0","id":102,"method":"tools/call","params":{"name":"download_from_remote","arguments":{"remote_path":"backups/db.tar.gz","local_dir":"{{escapedDownloadDir}}"} } }""");
+
+                Assert.NotNull(capturedTask);
+                Assert.Equal(TransferDirection.Download, capturedTask!.Direction);
+                Assert.Equal("/var/www/app/backups/db.tar.gz", capturedTask.SourcePath);
+                Assert.Equal(downloadDir, capturedTask.DestinationPath);
+                Assert.True(Directory.Exists(downloadDir));
+                Assert.Contains("Download via rsync over SSH", downloadResp);
+
+                // 3. ReadAndConfirm mode should prompt and reject when denied
+                tab.AiPermission = AiPermissionLevel.ReadAndConfirm;
+                capturedTask = null;
+                var pendingUpload = vm.McpServer.HandleJsonRpcMessageAsync(
+                    $$"""{"jsonrpc":"2.0","id":103,"method":"tools/call","params":{"name":"upload_to_remote","arguments":{"local_path":"{{escapedLocal}}"} } }""");
+
+                for (int i = 0; i < 40 && !tab.HasPendingAiConfirmation; i++)
+                {
+                    await Task.Delay(25);
+                }
+                Assert.True(tab.HasPendingAiConfirmation);
+                tab.RejectAiActionCommand.Execute(null);
+
+                var rejectedResp = await pendingUpload;
+                Assert.Null(capturedTask);
+                Assert.Contains("Upload rejected by user", rejectedResp);
+
+                // 4. Non-existent local_path should return an error cleanly
+                tab.AiPermission = AiPermissionLevel.Auto;
+                var missingResp = await vm.McpServer.HandleJsonRpcMessageAsync(
+                    """{"jsonrpc":"2.0","id":104,"method":"tools/call","params":{"name":"upload_to_remote","arguments":{"local_path":"C:\\nonexistent_rsynczilla_file_12345.bin"}}}""");
+                Assert.Contains("Local path does not exist", missingResp);
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, true); } catch { }
+            }
         }
     }
 }

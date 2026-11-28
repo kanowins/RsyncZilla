@@ -230,7 +230,9 @@ namespace RsyncZilla.ViewModels
             McpServer = new McpServerService(
                 () => RemoteSessions.ToList(),
                 () => ActiveSession,
-                (msg, isErr) => AddLog(msg, isErr));
+                (msg, isErr) => AddLog(msg, isErr),
+                rsyncService: _rsyncService,
+                getFileExistsAction: () => CurrentFileExistsAction);
             _remoteEditService.LogMessageReceived += (msg, isErr) => AddLog(msg, isErr);
             _remoteEditService.FileUploaded += (session, path, len, time) => OnRemoteFileUploaded(session, path, len, time);
             _remoteEditService.FileUploadFailed += (session, path, file, err) => OnRemoteFileUploadFailed(session, path, file, err);
@@ -335,11 +337,14 @@ namespace RsyncZilla.ViewModels
             AddLog($"rsync engine detected at: {rsyncPath}", false);
             AddLog($"Transfer mode: {GetFileExistsActionDescription(CurrentFileExistsAction)}", false);
 
-            _ = Task.Run(async () =>
+            if (!UpdateService.IsStorePackage)
             {
-                await Task.Delay(3000);
-                await UpdateService.CheckForUpdatesAsync();
-            });
+                _ = Task.Run(async () =>
+                {
+                    await Task.Delay(3000);
+                    await UpdateService.CheckForUpdatesAsync();
+                });
+            }
         }
 
         public async Task RefreshAllPanelsAsync()

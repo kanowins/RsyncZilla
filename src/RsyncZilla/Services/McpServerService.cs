@@ -25,11 +25,18 @@ namespace RsyncZilla.Services
         private readonly Func<IReadOnlyList<RemoteSessionViewModel>> _getSessions;
         private readonly Func<RemoteSessionViewModel?> _getActiveSession;
         private readonly Action<string, bool>? _logger;
+        private readonly RsyncService _rsyncService;
+        private readonly Func<FileExistsAction> _getFileExistsAction;
         private readonly string _pipeName;
         private readonly int _tcpPort;
         private TcpListener? _tcpListener;
         private CancellationTokenSource? _cts;
         private bool _disposed;
+
+        /// <summary>
+        /// Optional hook for unit testing MCP rsync transfers without spawning rsync.exe.
+        /// </summary>
+        public Func<TransferTask, ConnectionProfile, FileExistsAction, CancellationToken, Task<bool>>? CustomRsyncExecutor { get; set; }
 
         public string PipeName => _pipeName;
         public int TcpPort { get; private set; }
@@ -40,11 +47,15 @@ namespace RsyncZilla.Services
             Func<RemoteSessionViewModel?> getActiveSession,
             Action<string, bool>? logger = null,
             string pipeName = DefaultPipeName,
-            int tcpPort = DefaultTcpPort)
+            int tcpPort = DefaultTcpPort,
+            RsyncService? rsyncService = null,
+            Func<FileExistsAction>? getFileExistsAction = null)
         {
             _getSessions = getSessions ?? throw new ArgumentNullException(nameof(getSessions));
             _getActiveSession = getActiveSession ?? throw new ArgumentNullException(nameof(getActiveSession));
             _logger = logger;
+            _rsyncService = rsyncService ?? new RsyncService();
+            _getFileExistsAction = getFileExistsAction ?? (() => FileExistsAction.OverwriteIfDifferent);
             _pipeName = string.IsNullOrWhiteSpace(pipeName) ? DefaultPipeName : pipeName;
             _tcpPort = tcpPort;
             TcpPort = tcpPort;
@@ -462,6 +473,62 @@ namespace RsyncZilla.Services
                         },
                         ["required"] = new JsonArray(JsonValue.Create("path"), JsonValue.Create("content"))
                     }
+                },
+                new JsonObject
+                {
+                    ["name"] = "upload_to_remote",
+                    ["description"] = "Uploads a local file (binary or text, any size) or an entire local folder from the user's Windows PC to the remote server using RsyncZilla's native rsync over SSH delta-transfer engine (with automatic resume and retry). In 'ReadAndConfirm' mode, prompts the user for approval in the terminal UI before transferring.",
+                    ["inputSchema"] = new JsonObject
+                    {
+                        ["type"] = "object",
+                        ["properties"] = new JsonObject
+                        {
+                            ["local_path"] = new JsonObject
+                            {
+                                ["type"] = "string",
+                                ["description"] = "Full path to the local file or folder on the user's Windows PC (e.g. 'C:\\Users\\Name\\Desktop\\archive.zip' or 'E:\\projects\\dist')."
+                            },
+                            ["remote_dir"] = new JsonObject
+                            {
+                                ["type"] = "string",
+                                ["description"] = "Remote destination directory on the server (absolute, or relative to the session's current directory). Defaults to the session's current remote directory."
+                            },
+                            ["session_id"] = new JsonObject
+                            {
+                                ["type"] = "string",
+                                ["description"] = "Optional tab name such as 'MCP1', 'MCP2', or session_id from list_terminal_sessions."
+                            }
+                        },
+                        ["required"] = new JsonArray(JsonValue.Create("local_path"))
+                    }
+                },
+                new JsonObject
+                {
+                    ["name"] = "download_from_remote",
+                    ["description"] = "Downloads a remote file (binary or text, any size) or an entire remote folder from the server to the user's Windows PC using RsyncZilla's native rsync over SSH delta-transfer engine (with automatic resume and retry). In 'ReadAndConfirm' mode, prompts the user for approval in the terminal UI before transferring.",
+                    ["inputSchema"] = new JsonObject
+                    {
+                        ["type"] = "object",
+                        ["properties"] = new JsonObject
+                        {
+                            ["remote_path"] = new JsonObject
+                            {
+                                ["type"] = "string",
+                                ["description"] = "Remote file or folder path on the server (absolute, or relative to the session's current directory)."
+                            },
+                            ["local_dir"] = new JsonObject
+                            {
+                                ["type"] = "string",
+                                ["description"] = "Local destination directory on the user's Windows PC (created automatically if it does not exist). Defaults to the session's local directory or the user's Downloads folder."
+                            },
+                            ["session_id"] = new JsonObject
+                            {
+                                ["type"] = "string",
+                                ["description"] = "Optional tab name such as 'MCP1', 'MCP2', or session_id from list_terminal_sessions."
+                            }
+                        },
+                        ["required"] = new JsonArray(JsonValue.Create("remote_path"))
+                    }
                 }
             };
 
@@ -503,6 +570,12 @@ namespace RsyncZilla.Services
 
                 case "write_remote_file":
                     return await HandleWriteRemoteFileAsync(args, ct);
+
+                case "upload_to_remote":
+                    return await HandleUploadToRemoteAsync(args, ct);
+
+                case "download_from_remote":
+                    return await HandleDownloadFromRemoteAsync(args, ct);
 
                 default:
                     return BuildToolCallText($"Unknown tool: '{toolName}'.", isError: true);
@@ -841,8 +914,256 @@ namespace RsyncZilla.Services
             return BuildToolCallText($"Successfully wrote {content.Length} bytes to '{resolvedPath}'.", isError: false);
         }
 
+        private async Task<JsonObject> HandleUploadToRemoteAsync(JsonObject? args, CancellationToken ct)
+        {
+            var rawLocalPath = args?["local_path"]?.GetValue<string>();
+            if (string.IsNullOrWhiteSpace(rawLocalPath))
+            {
+                return BuildToolCallText("Parameter 'local_path' is required.", isError: true);
+            }
+
+            string fullLocalPath;
+            try
+            {
+                fullLocalPath = Path.GetFullPath(rawLocalPath.Trim());
+            }
+            catch (Exception ex)
+            {
+                return BuildToolCallText($"Invalid local_path '{rawLocalPath}': {ex.Message}", isError: true);
+            }
+
+            bool isFile = File.Exists(fullLocalPath);
+            bool isDir = Directory.Exists(fullLocalPath);
+            if (!isFile && !isDir)
+            {
+                return BuildToolCallText($"Local path does not exist: '{fullLocalPath}'.", isError: true);
+            }
+
+            var sessionId = args?["session_id"]?.GetValue<string>();
+            var (session, err) = ResolveTargetSession(sessionId);
+            if (session == null)
+            {
+                return BuildToolCallText(err!, isError: true);
+            }
+
+            var basePath = !string.IsNullOrWhiteSpace(session.RemoteBrowser.CurrentPath)
+                ? session.RemoteBrowser.CurrentPath
+                : (session.InitialTerminalPath ?? "/");
+
+            var rawRemoteDir = args?["remote_dir"]?.GetValue<string>();
+            var resolvedRemoteDir = string.IsNullOrWhiteSpace(rawRemoteDir)
+                ? basePath
+                : Views.TerminalView.ResolveRemotePath(rawRemoteDir, session.SftpService.HomeDirectory, basePath);
+
+            var trimmedLocal = fullLocalPath.TrimEnd('\\', '/');
+            var itemName = Path.GetFileName(trimmedLocal);
+            if (string.IsNullOrEmpty(itemName)) itemName = trimmedLocal;
+
+            if (session.AiPermission == AiPermissionLevel.ReadAndConfirm)
+            {
+                var kindLabel = isDir ? "folder" : "file";
+                var approved = await session.RequestAiConfirmationAsync(
+                    $"Upload {kindLabel} via rsync",
+                    $"{fullLocalPath}  →  {resolvedRemoteDir}",
+                    ct);
+                if (!approved)
+                {
+                    _logger?.Invoke($"[MCP] User rejected rsync upload on {session.Title}: {fullLocalPath} -> {resolvedRemoteDir}", true);
+                    return BuildToolCallText($"Upload rejected by user in RsyncZilla: {fullLocalPath} -> {resolvedRemoteDir}", isError: true);
+                }
+            }
+
+            var task = new TransferTask
+            {
+                FileName = itemName,
+                SourcePath = trimmedLocal,
+                DestinationPath = resolvedRemoteDir,
+                Direction = TransferDirection.Upload,
+                IsDirectory = isDir,
+                TotalBytes = isFile ? new FileInfo(fullLocalPath).Length : 0,
+                Status = TransferStatus.Pending
+            };
+
+            var profile = new ConnectionProfile
+            {
+                Host = session.Host,
+                Port = session.Port > 0 ? session.Port : 22,
+                Username = session.Username,
+                Password = session.Password ?? string.Empty
+            };
+
+            session.TerminalSession?.WriteAiNoticeToTerminal($"⬆️ Uploading via rsync: {itemName} → {resolvedRemoteDir}");
+            _logger?.Invoke($"[MCP] Uploading via rsync on {session.Title}: '{fullLocalPath}' -> '{resolvedRemoteDir}'", false);
+
+            var fileExistsAction = _getFileExistsAction();
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            bool ok = CustomRsyncExecutor != null
+                ? await CustomRsyncExecutor(task, profile, fileExistsAction, ct)
+                : await _rsyncService.ExecuteTransferAsync(task, profile, fileExistsAction, ct);
+            sw.Stop();
+
+            if (!ok)
+            {
+                var errMsg = !string.IsNullOrWhiteSpace(task.ErrorMessage)
+                    ? task.ErrorMessage
+                    : $"rsync upload failed for '{fullLocalPath}' -> '{resolvedRemoteDir}'.";
+                session.TerminalSession?.WriteAiNoticeToTerminal($"❌ Upload failed: {errMsg}", ansiColor: "1;31");
+                _logger?.Invoke($"[MCP] rsync upload failed on {session.Title}: {errMsg}", true);
+                return BuildToolCallText(errMsg, isError: true);
+            }
+
+            var remoteTargetPath = resolvedRemoteDir.TrimEnd('/') + "/" + itemName;
+            session.TerminalSession?.WriteAiNoticeToTerminal($"✅ Upload complete: {remoteTargetPath} ({sw.Elapsed.TotalSeconds:0.0}s)", ansiColor: "1;32");
+            _ = session.RemoteBrowser.RefreshAsync();
+
+            var sb = new StringBuilder();
+            sb.AppendLine("Transfer: Upload via rsync over SSH");
+            sb.AppendLine($"Session: {session.Title}");
+            sb.AppendLine($"Local Source: {fullLocalPath}");
+            sb.AppendLine($"Remote Destination: {remoteTargetPath}");
+            sb.AppendLine($"Type: {(isDir ? "Directory (recursive)" : $"File ({task.TotalBytes} bytes)")}");
+            sb.AppendLine($"Status: Completed in {sw.Elapsed.TotalSeconds:0.1}s");
+            return BuildToolCallText(sb.ToString().TrimEnd(), isError: false);
+        }
+
+        private async Task<JsonObject> HandleDownloadFromRemoteAsync(JsonObject? args, CancellationToken ct)
+        {
+            var rawRemotePath = args?["remote_path"]?.GetValue<string>();
+            if (string.IsNullOrWhiteSpace(rawRemotePath))
+            {
+                return BuildToolCallText("Parameter 'remote_path' is required.", isError: true);
+            }
+
+            var sessionId = args?["session_id"]?.GetValue<string>();
+            var (session, err) = ResolveTargetSession(sessionId);
+            if (session == null)
+            {
+                return BuildToolCallText(err!, isError: true);
+            }
+
+            var basePath = !string.IsNullOrWhiteSpace(session.RemoteBrowser.CurrentPath)
+                ? session.RemoteBrowser.CurrentPath
+                : (session.InitialTerminalPath ?? "/");
+
+            var resolvedRemotePath = Views.TerminalView.ResolveRemotePath(rawRemotePath, session.SftpService.HomeDirectory, basePath);
+
+            var rawLocalDir = args?["local_dir"]?.GetValue<string>();
+            string resolvedLocalDir;
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(rawLocalDir))
+                {
+                    resolvedLocalDir = Path.GetFullPath(rawLocalDir.Trim());
+                }
+                else if (!string.IsNullOrWhiteSpace(session.LastLocalPath) &&
+                         !string.Equals(session.LastLocalPath.Trim(), "This PC", StringComparison.OrdinalIgnoreCase) &&
+                         Directory.Exists(session.LastLocalPath))
+                {
+                    resolvedLocalDir = Path.GetFullPath(session.LastLocalPath);
+                }
+                else
+                {
+                    resolvedLocalDir = Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                        "Downloads");
+                }
+            }
+            catch (Exception ex)
+            {
+                return BuildToolCallText($"Invalid local_dir '{rawLocalDir}': {ex.Message}", isError: true);
+            }
+
+            var trimmedRemote = resolvedRemotePath.TrimEnd('/');
+            var itemName = trimmedRemote.Contains('/')
+                ? trimmedRemote.Substring(trimmedRemote.LastIndexOf('/') + 1)
+                : trimmedRemote;
+            if (string.IsNullOrEmpty(itemName)) itemName = "download";
+
+            if (session.AiPermission == AiPermissionLevel.ReadAndConfirm)
+            {
+                var approved = await session.RequestAiConfirmationAsync(
+                    "Download via rsync",
+                    $"{resolvedRemotePath}  →  {resolvedLocalDir}",
+                    ct);
+                if (!approved)
+                {
+                    _logger?.Invoke($"[MCP] User rejected rsync download on {session.Title}: {resolvedRemotePath} -> {resolvedLocalDir}", true);
+                    return BuildToolCallText($"Download rejected by user in RsyncZilla: {resolvedRemotePath} -> {resolvedLocalDir}", isError: true);
+                }
+            }
+
+            try
+            {
+                Directory.CreateDirectory(resolvedLocalDir);
+            }
+            catch (Exception ex)
+            {
+                return BuildToolCallText($"Could not create local destination directory '{resolvedLocalDir}': {ex.Message}", isError: true);
+            }
+
+            bool isRemoteDir = resolvedRemotePath.EndsWith("/", StringComparison.Ordinal);
+
+            var task = new TransferTask
+            {
+                FileName = itemName,
+                SourcePath = trimmedRemote,
+                DestinationPath = resolvedLocalDir,
+                Direction = TransferDirection.Download,
+                IsDirectory = isRemoteDir,
+                Status = TransferStatus.Pending
+            };
+
+            var profile = new ConnectionProfile
+            {
+                Host = session.Host,
+                Port = session.Port > 0 ? session.Port : 22,
+                Username = session.Username,
+                Password = session.Password ?? string.Empty
+            };
+
+            session.TerminalSession?.WriteAiNoticeToTerminal($"⬇️ Downloading via rsync: {resolvedRemotePath} → {resolvedLocalDir}");
+            _logger?.Invoke($"[MCP] Downloading via rsync on {session.Title}: '{resolvedRemotePath}' -> '{resolvedLocalDir}'", false);
+
+            var fileExistsAction = _getFileExistsAction();
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            bool ok = CustomRsyncExecutor != null
+                ? await CustomRsyncExecutor(task, profile, fileExistsAction, ct)
+                : await _rsyncService.ExecuteTransferAsync(task, profile, fileExistsAction, ct);
+            sw.Stop();
+
+            if (!ok)
+            {
+                var errMsg = !string.IsNullOrWhiteSpace(task.ErrorMessage)
+                    ? task.ErrorMessage
+                    : $"rsync download failed for '{resolvedRemotePath}' -> '{resolvedLocalDir}'.";
+                session.TerminalSession?.WriteAiNoticeToTerminal($"❌ Download failed: {errMsg}", ansiColor: "1;31");
+                _logger?.Invoke($"[MCP] rsync download failed on {session.Title}: {errMsg}", true);
+                return BuildToolCallText(errMsg, isError: true);
+            }
+
+            var localResultPath = Path.Combine(resolvedLocalDir, itemName);
+            session.TerminalSession?.WriteAiNoticeToTerminal($"✅ Download complete: {localResultPath} ({sw.Elapsed.TotalSeconds:0.0}s)", ansiColor: "1;32");
+
+            var sb = new StringBuilder();
+            sb.AppendLine("Transfer: Download via rsync over SSH");
+            sb.AppendLine($"Session: {session.Title}");
+            sb.AppendLine($"Remote Source: {resolvedRemotePath}");
+            sb.AppendLine($"Local Destination: {localResultPath}");
+            if (File.Exists(localResultPath))
+            {
+                sb.AppendLine($"Downloaded Size: {new FileInfo(localResultPath).Length} bytes");
+            }
+            sb.AppendLine($"Status: Completed in {sw.Elapsed.TotalSeconds:0.1}s");
+            return BuildToolCallText(sb.ToString().TrimEnd(), isError: false);
+        }
+
         public static string GetMcpBridgeBinaryPath()
         {
+            if (StorePackageHelper.IsRunningAsMsix())
+            {
+                return StorePackageHelper.GetMsixMcpAliasPath();
+            }
+
             var baseDir = AppDomain.CurrentDomain.BaseDirectory;
             var candidates = new[]
             {

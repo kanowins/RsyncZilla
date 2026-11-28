@@ -672,7 +672,9 @@
 
             <!-- Help Menu -->
             <MenuItem Header="_Help">
-                <MenuItem Header="Check for _Updates..." Command="{Binding CheckForUpdatesCommand}">
+                <MenuItem Header="Check for _Updates..."
+                          Command="{Binding CheckForUpdatesCommand}"
+                          Visibility="{Binding UpdateService.IsStorePackage, Converter={StaticResource InverseBoolToVisConverter}}">
                     <MenuItem.Icon>
                         <Image Source="{StaticResource FluentUpdateIcon}" Width="16" Height="16"/>
                     </MenuItem.Icon>

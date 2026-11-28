@@ -1,5 +1,18 @@
 # RsyncZilla Release Notes
 
+## Version 1.7.5 (2026-11-28)
+
+### ✨ New Features & Improvements
+- **MCP Binary File & Folder Transfers via `rsync` over SSH**:
+  - Added two new Model Context Protocol (MCP) tools — **`upload_to_remote`** and **`download_from_remote`** — allowing AI assistants (Claude, ChatGPT, Cursor, Antigravity, local LLMs) to upload or download binary files, large archives, or entire folders between your Windows PC and remote servers using RsyncZilla's native **`rsync` over SSH** delta-transfer engine (with automatic resume, retry, and configured overwrite rules).
+  - Full permission enforcement: in **`🛡️ AI: Confirm`** mode, both upload and download requests display an interactive **`✅ Allow` / `❌ Deny`** confirmation banner showing exact source and destination paths before transferring.
+  - Prints live progress/completion notices directly in the terminal while keeping the shell prompt intact and refreshing the remote file browser upon upload.
+- **Microsoft Store (MSIX) Packaging & Runtime Support**:
+  - Added `StorePackageHelper` to detect Microsoft Store / MSIX installations, disable external `.exe` self-updates when managed by the Store, and expose a stable `AppExecutionAlias` (`%LOCALAPPDATA%\Microsoft\WindowsApps\RsyncAskPass.exe`) for MCP clients.
+  - Added automated MSIX build tooling (`build-msix.bat` / `scripts/build-msix.ps1`) with unified `resources.pri` and unplated transparent Windows 11 taskbar icons.
+
+---
+
 ## Version 1.7.4 (2026-11-18)
 
 ### ✨ New Features & Improvements

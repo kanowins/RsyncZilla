@@ -24,6 +24,11 @@ namespace RsyncZilla.Services
 
         public string CurrentVersion { get; set; } = typeof(UpdateCheckService).Assembly.GetName().Version?.ToString(3) ?? "1.0.1";
 
+        /// <summary>
+        /// True when installed from the Microsoft Store (MSIX). Store-managed packages must not self-update via external .exe installers.
+        /// </summary>
+        public bool IsStorePackage => StorePackageHelper.IsRunningAsMsix();
+
         private bool _isUpdateAvailable;
         public bool IsUpdateAvailable
         {
@@ -78,6 +83,11 @@ namespace RsyncZilla.Services
 
         public async Task<(bool hasUpdate, string? version, string? notes, string? url)> CheckForUpdatesAsync()
         {
+            if (IsStorePackage)
+            {
+                return (false, CurrentVersion, string.Empty, ReleaseUrl);
+            }
+
             if (IsChecking) return (IsUpdateAvailable, LatestVersion, ReleaseNotes, ReleaseUrl);
             IsChecking = true;
 

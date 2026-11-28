@@ -182,7 +182,6 @@ For complete details, license texts, copyright notices, and instructions on acce
 
 ---
 
-## 🔐 Code Signing & Privacy
+## 🔐 Privacy
 
-- **Code Signing Policy:** Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). See **[CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)** for full details on team roles and build provenance.
 - **Privacy Policy:** RsyncZilla collects zero telemetry and never transmits personal data. See **[PRIVACY.md](PRIVACY.md)** for full details on network behavior and local storage.
